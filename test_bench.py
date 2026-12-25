@@ -12,7 +12,7 @@ from bench_stress import shuffle_dinuc
 from bench_pairwise import make_case, prediction_pairs, score_pairs
 from bench_strict import Event, match, replay
 from bench_suite import Run, fasta
-from bench_tree import distance, representation, rf, simulate
+from bench_tree import TreeScores, distance, representation, rf, simulate
 from Bio import Phylo
 from Bio.Seq import reverse_complement
 
@@ -113,6 +113,20 @@ class Strict(unittest.TestCase):
 
 
 class TreeTests(unittest.TestCase):
+    def test_single_copy_truth_removes_the_shared_negative_axis_not_each_leafs_tail(self):
+        # A and B each carry one mirrored site, but different ones. Both
+        # negative columns must disappear without dropping the insertion at 4.
+        tree = Phylo.read(io.StringIO("((a,b),(c,d));"), "newick")
+        left, right = np.array([1, 2, 3, -2]), np.array([1, 3, 4, -4])
+        rows = {"a": "ACGG", "b": "AGCT", "c": "ACGG", "d": "AGCT"}
+        sites = {"a": left, "b": right, "c": left, "d": right}
+        with TemporaryDirectory() as tmp:
+            scores = TreeScores(Path(tmp), Path(tmp), tree, rows, sites)
+            self.assertEqual(scores.single_copy_truth(), {
+                "a": "ACG-", "b": "A-GC", "c": "ACG-", "d": "A-GC",
+            })
+            self.assertEqual(scores.t["a", "c"][0], 4)
+
     def test_rf(self):
         def tree(s):
             return Phylo.read(io.StringIO(s), "newick")

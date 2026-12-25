@@ -21,13 +21,17 @@ import statistics
 import subprocess
 import sys
 from collections import defaultdict
+from importlib.metadata import version as pkg_version
 from pathlib import Path
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent
 FORMAT = "wga-co-tree-validation-v1"
+FORMAT_V2 = "wga-co-tree-validation-v2"
+DESIGN_FORMAT_V2 = "wga-co-panel-design-v2"
 TEST_SEEDS = list(range(31001, 31011))
+V2_BLIND_SEEDS = list(range(81001, 81011))
 DEV_SEEDS = list(range(21001, 21004))
 HEIGHTS = [0.02, 0.05, 0.10]
 TAXA = 20
@@ -39,6 +43,19 @@ BENCH_FILES = (
     "bench_organelle.py",
     "bench_stress.py",
     "bench_validation.py",
+    "wga3.cpp",
+)
+BENCH_FILES_V2 = (
+    "wga_star.py",
+    "bench_suite.py",
+    "bench_tree.py",
+    "bench_report.py",
+    "bench_star.py",
+    "bench_strict.py",
+    "bench_organelle.py",
+    "bench_stress.py",
+    "bench_validation.py",
+    "bench_frozen_v2.py",
     "wga3.cpp",
 )
 RESOURCE_SCREEN = {
@@ -147,11 +164,286 @@ def _available_memory_bytes():
     raise RuntimeError("cannot determine available memory")
 
 
+def _mafft_fingerprint():
+    resolved = shutil.which("mafft")
+    if not resolved:
+        return None
+    path = Path(resolved).resolve()
+    proc = subprocess.run([str(path), "--version"], capture_output=True, text=True, check=False)
+    ver_text = (proc.stderr or proc.stdout).strip().splitlines()
+    return {
+        "path": str(path),
+        "version": ver_text[0] if ver_text else "unknown",
+        "sha256": sha256(path) if path.is_file() else None,
+    }
+
+
+def _validate_design_v2(design):
+    if design.get("format") != DESIGN_FORMAT_V2:
+        raise ValueError(f"unsupported v2 design format: {design.get('format')!r}")
+    panel_type = design.get("panel_type")
+    if panel_type not in ("blind", "dev_drill"):
+        raise ValueError(f"panel_type must be 'blind' or 'dev_drill', got {panel_type!r}")
+    seeds = design.get("seeds")
+    excluded = design.get("excluded_seeds", [])
+    heights = design.get("heights")
+    taxa = design.get("taxa")
+    if (
+        not isinstance(seeds, list)
+        or not seeds
+        or len(set(seeds)) != len(seeds)
+        or any(not isinstance(s, int) or s <= 0 for s in seeds)
+    ):
+        raise ValueError("design seeds must be unique positive integers")
+    if (
+        not isinstance(heights, list)
+        or not heights
+        or len(set(heights)) != len(heights)
+        or any(not isinstance(h, (int, float)) or h <= 0 or not math.isfinite(h) for h in heights)
+    ):
+        raise ValueError("design heights must be unique positive finite numbers")
+    if not isinstance(taxa, int) or taxa < 4:
+        raise ValueError("design taxa must be an integer >= 4")
+    if set(seeds) & set(excluded):
+        raise ValueError("design seeds overlap with excluded_seeds")
+    if panel_type == "blind":
+        if set(seeds) & set(DEV_SEEDS):
+            raise ValueError("blind design must not contain development seeds")
+        if set(seeds) & set(TEST_SEEDS):
+            raise ValueError("blind design must not reuse v1 test seeds")
+        if design.get("quick") is not False or design.get("no_repeats") is not False:
+            raise ValueError("blind design requires quick=false and no_repeats=false")
+        if taxa != TAXA:
+            raise ValueError(f"blind design requires taxa={TAXA}")
+    else:
+        if not set(seeds).issubset(DEV_SEEDS):
+            raise ValueError("dev_drill design is restricted to development seeds 21001-21003")
+
+    names = [f"sp{i:02d}" for i in range(taxa)]
+    fixed_ref = design.get("fixed_reference")
+    if fixed_ref not in names:
+        raise ValueError(f"fixed_reference {fixed_ref!r} not in {names[:3]}..{names[-1]}")
+    strategies = design.get("strategies")
+    if not isinstance(strategies, list) or not strategies or len(set(strategies)) != len(strategies):
+        raise ValueError("design strategies must be a non-empty list of unique entries")
+    allowed = {"fixed", "auto15", "random3", *names}
+    if set(strategies) - allowed:
+        raise ValueError(f"unsupported strategies: {sorted(set(strategies) - allowed)}")
+    if "random3" in strategies:
+        rng_seed = design.get("random_reference_rng_seed")
+        if not isinstance(rng_seed, int):
+            raise ValueError("random_reference_rng_seed must be an integer")
+        rng = np.random.default_rng(rng_seed)
+        expected_random = {
+            str(s): [f"sp{i:02d}" for i in rng.choice(taxa, 3, replace=False)]
+            for s in sorted(seeds)
+        }
+        observed_random = design.get("random_references")
+        if observed_random != expected_random:
+            raise ValueError("design random_references does not match rng_seed draw in sorted seed order")
+    if not isinstance(design.get("engine_args", []), list):
+        raise ValueError("design engine_args must be a list of strings")
+    policy = design.get("execution_policy", {})
+    for key in (
+        "max_jobs",
+        "max_total_threads",
+        "memory_limit_gib_per_process",
+        "reserved_system_memory_gib",
+        "wga_timeout_s",
+        "mafft_timeout_s",
+        "retry_max_attempts",
+    ):
+        if not isinstance(policy.get(key), int) or policy[key] < 1:
+            raise ValueError(f"execution_policy.{key} must be a positive integer")
+    stats = design.get("statistics", {})
+    if not isinstance(stats.get("bootstrap_replicates"), int) or stats["bootstrap_replicates"] < 1:
+        raise ValueError("statistics.bootstrap_replicates must be a positive integer")
+    if not isinstance(stats.get("bootstrap_seed"), int):
+        raise ValueError("statistics.bootstrap_seed must be an integer")
+    if "thresholds" not in design or not isinstance(design["thresholds"], dict):
+        raise ValueError("design must specify preregistered thresholds")
+    return design
+
+
+def make_frozen_v2_config(
+    design_path,
+    path,
+    wga=ROOT / "wga3",
+    jobs=4,
+    threads=4,
+    timeout=None,
+    mafft_timeout=None,
+    compile_cmd=None,
+    check_environment=True,
+):
+    """Freeze a versioned v2 panel design together with all scripts, tools, and budgets."""
+    from bench_frozen_v2 import _task_bounds
+
+    path = Path(path)
+    if path.exists():
+        raise FileExistsError(f"refusing to overwrite frozen plan: {path}")
+    design_path = Path(design_path).resolve()
+    design = _validate_design_v2(json.loads(design_path.read_text()))
+    policy = design["execution_policy"]
+    wga_timeout = int(timeout if timeout is not None else policy["wga_timeout_s"])
+    mafft_lim = int(mafft_timeout if mafft_timeout is not None else policy["mafft_timeout_s"])
+    if jobs < 1 or threads < 1 or wga_timeout < 1 or mafft_lim < 1:
+        raise ValueError("jobs, threads, and timeouts must be positive")
+    if jobs > policy["max_jobs"] or jobs * threads > policy["max_total_threads"]:
+        raise ValueError(
+            f"jobs={jobs}, threads={threads} exceeds execution_policy "
+            f"(max_jobs={policy['max_jobs']}, max_total_threads={policy['max_total_threads']})"
+        )
+    wga = Path(wga).resolve()
+    if not wga.is_file() or not os.access(wga, os.X_OK):
+        raise FileNotFoundError(f"WGA executable missing or not executable: {wga}")
+    absent = [name for name in BENCH_FILES_V2 if not (ROOT / name).is_file()]
+    if absent:
+        raise FileNotFoundError(f"missing v2 benchmark sources: {', '.join(absent)}")
+
+    mafft_info = _mafft_fingerprint()
+    if design.get("include_mafft", True) and mafft_info is None:
+        raise FileNotFoundError("mafft is required by design but not found on PATH")
+
+    affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
+    total_threads = jobs * threads
+    if check_environment and affinity and total_threads > len(affinity):
+        raise ValueError(
+            f"jobs*threads={total_threads} exceeds available affinity CPUs={len(affinity)}"
+        )
+    mem_available = _available_memory_bytes()
+    reserve_gib = int(policy["reserved_system_memory_gib"])
+    cap_gib = int(policy["memory_limit_gib_per_process"])
+    reserve = reserve_gib * 1024**3
+    if mem_available <= reserve:
+        raise ValueError("insufficient available memory for reserved system budget")
+    mem_per_job = min(cap_gib, int((mem_available - reserve) // (jobs * 1024**3)))
+    if mem_per_job < 1:
+        raise ValueError("insufficient available memory for per-process limit")
+
+    config = {
+        "format": FORMAT_V2,
+        "created_utc": __import__("datetime").datetime.now(
+            __import__("datetime").timezone.utc
+        ).isoformat(),
+        "design_source": {"path": str(design_path), "sha256": sha256(design_path)},
+        "design": design,
+        "task_bounds": _task_bounds(design),
+        "execution": {
+            "jobs": jobs,
+            "threads_per_alignment": threads,
+            "max_alignment_threads_total": total_threads,
+            "wga_timeout_s": wga_timeout,
+            "mafft_timeout_s": mafft_lim,
+            "memory_limit_gib_per_process": mem_per_job,
+            "reserved_system_memory_gib": reserve_gib,
+            "cpu_affinity": affinity[:total_threads] if affinity else [],
+            "retry_max_attempts": int(policy["retry_max_attempts"]),
+            "retry_on_timeout": bool(policy["retry_on_timeout"]),
+            "blas_threads": int(policy.get("blas_threads", 1)),
+            "resource_scope": (
+                "RLIMIT_AS (via prlimit or setrlimit) applies to each child alignment process; "
+                "GNU time maxrss is per process, not aggregate batch RSS"
+            ),
+        },
+        "machine": {
+            "platform": platform.platform(),
+            "python": sys.version,
+            "packages": {k: pkg_version(k) for k in ("numpy", "biopython", "networkx")},
+            "affinity_cpus": affinity,
+            "available_memory_bytes_at_freeze": mem_available,
+        },
+        "wga": {
+            "path": str(wga),
+            "sha256": sha256(wga),
+            "extra_args": list(design.get("engine_args", [])),
+            "compile_cmd": compile_cmd or "frozen binary (no rebuild in v1.4)",
+        },
+        "mafft": mafft_info,
+        "source_sha256": {name: sha256(ROOT / name) for name in BENCH_FILES_V2},
+    }
+    config["integrity_sha256"] = canonical_digest(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x") as stream:
+        json.dump(config, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    return config
+
+
+def _validate_v2_config(config, check_environment=True):
+    from bench_frozen_v2 import _task_bounds
+
+    if config.get("integrity_sha256") != canonical_digest(config):
+        raise ValueError("frozen-plan integrity hash mismatch")
+    design = _validate_design_v2(config["design"])
+    if config.get("task_bounds") != _task_bounds(design):
+        raise ValueError("frozen task_bounds disagree with design")
+    if set(config.get("source_sha256", {})) != set(BENCH_FILES_V2):
+        raise ValueError("frozen source file set differs from v2 specification")
+    for name, expected in config["source_sha256"].items():
+        source = ROOT / name
+        if not source.is_file() or sha256(source) != expected:
+            raise ValueError(f"benchmark source changed since freeze: {source}")
+    wga_cfg = config["wga"]
+    wga = Path(wga_cfg["path"])
+    if not wga.is_file() or sha256(wga) != wga_cfg["sha256"]:
+        raise ValueError(f"candidate binary changed or missing: {wga}")
+    if list(wga_cfg.get("extra_args", [])) != list(design.get("engine_args", [])):
+        raise ValueError("wga extra_args differ from design engine_args")
+    if design.get("include_mafft", True):
+        mafft_cfg = config.get("mafft") or {}
+        mafft_path = Path(mafft_cfg.get("path", ""))
+        if not mafft_path.is_file():
+            raise ValueError(f"frozen MAFFT missing: {mafft_path}")
+        if mafft_cfg.get("sha256") and sha256(mafft_path) != mafft_cfg["sha256"]:
+            raise ValueError(f"frozen MAFFT binary changed: {mafft_path}")
+        proc = subprocess.run([str(mafft_path), "--version"], capture_output=True, text=True, check=False)
+        ver_lines = (proc.stderr or proc.stdout).strip().splitlines()
+        cur_ver = ver_lines[0] if ver_lines else "unknown"
+        if cur_ver != mafft_cfg.get("version"):
+            raise ValueError(f"MAFFT version changed: {cur_ver!r} != {mafft_cfg.get('version')!r}")
+
+    execution = config["execution"]
+    policy = design["execution_policy"]
+    jobs = execution["jobs"]
+    threads = execution["threads_per_alignment"]
+    if (
+        jobs < 1
+        or threads < 1
+        or jobs > policy["max_jobs"]
+        or jobs * threads > policy["max_total_threads"]
+        or execution.get("max_alignment_threads_total") != jobs * threads
+    ):
+        raise ValueError("invalid or over-budget frozen resource settings")
+    if execution["memory_limit_gib_per_process"] < 1:
+        raise ValueError("invalid per-process memory limit")
+    if check_environment:
+        available = set(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else set()
+        frozen = set(execution["cpu_affinity"])
+        if available:
+            if len(frozen) < jobs * threads:
+                raise ValueError(
+                    f"frozen cpu_affinity covers only {len(frozen)} CPUs; need {jobs * threads}"
+                )
+            if not frozen.issubset(available):
+                raise ValueError(f"frozen CPU affinity is unavailable: {sorted(frozen - available)}")
+        needed = (
+            jobs * execution["memory_limit_gib_per_process"]
+            + execution["reserved_system_memory_gib"]
+        ) * 1024**3
+        if _available_memory_bytes() < needed:
+            raise ValueError("available memory is below the frozen resource budget")
+    return config
+
+
 def validate_frozen_config(path, check_environment=True):
-    """Reject altered design, binary, source, or unavailable frozen resources."""
+    """Reject altered design, binary, source, or unavailable frozen resources (v1 and v2)."""
     path = Path(path).resolve()
     config = json.loads(path.read_text())
-    if config.get("format") != FORMAT:
+    fmt = config.get("format")
+    if fmt == FORMAT_V2:
+        return _validate_v2_config(config, check_environment=check_environment)
+    if fmt != FORMAT:
         raise ValueError("unsupported frozen-plan format")
     if config.get("integrity_sha256") != canonical_digest(config):
         raise ValueError("frozen-plan integrity hash mismatch")
@@ -193,6 +485,45 @@ def validate_frozen_config(path, check_environment=True):
     return config
 
 
+def dry_run_v2_summary(config, out):
+    design = config["design"]
+    execution = config["execution"]
+    bounds = config["task_bounds"]
+    return {
+        "format": FORMAT_V2,
+        "panel_type": design["panel_type"],
+        "name": design.get("name", "v2"),
+        "integrity_sha256": config["integrity_sha256"],
+        "out": str(Path(out).resolve()),
+        "seeds": design["seeds"],
+        "heights": design["heights"],
+        "taxa": design["taxa"],
+        "quick": design["quick"],
+        "strategies": design["strategies"],
+        "wga": config["wga"],
+        "mafft": config.get("mafft"),
+        "resources": {
+            "jobs": execution["jobs"],
+            "threads_per_alignment": execution["threads_per_alignment"],
+            "max_alignment_threads_total": execution["max_alignment_threads_total"],
+            "cpu_affinity": execution["cpu_affinity"],
+            "memory_limit_gib_per_process": execution["memory_limit_gib_per_process"],
+            "reserved_system_memory_gib": execution["reserved_system_memory_gib"],
+            "wga_timeout_s": execution["wga_timeout_s"],
+            "mafft_timeout_s": execution["mafft_timeout_s"],
+            "retry_max_attempts": execution["retry_max_attempts"],
+            "retry_on_timeout": execution["retry_on_timeout"],
+            "blas_threads": execution["blas_threads"],
+        },
+        "task_bounds": bounds,
+        "thresholds": design["thresholds"],
+        "note": (
+            "Dry run only: output directory not created and no sequences generated. "
+            "Exact physical WGA task count is locked after isolated auto-reference selection."
+        ),
+    }
+
+
 def frozen_command(config):
     execution, design = config["execution"], config["design"]
     return [
@@ -218,11 +549,20 @@ def frozen_command(config):
     ]
 
 
-def run_frozen(config_path, out, dry_run=False):
-    """Validate then optionally launch the frozen panel under resource limits."""
+def run_frozen(config_path, out, dry_run=False, *, resume=False, skip_unblind=False):
+    """Validate then optionally launch (or resume) a frozen v1 or v2 panel."""
     config_path = Path(config_path).resolve()
     config = validate_frozen_config(config_path)
     out = Path(out).resolve()
+    if config.get("format") == FORMAT_V2:
+        if dry_run:
+            return dry_run_v2_summary(config, out)
+        from bench_frozen_v2 import execute_v2
+
+        return execute_v2(config_path, config, out, resume=resume, skip_unblind=skip_unblind)
+
+    if resume or skip_unblind:
+        raise ValueError("--resume and --skip-unblind are only supported for v2 frozen plans")
     if out.exists():
         raise FileExistsError(f"refusing to use existing output directory: {out}")
     cmd = frozen_command(config)
@@ -283,52 +623,100 @@ def stratified_paired_bootstrap(a, b, strata, replicates=BOOTSTRAPS, seed=554):
 
 
 def paired_effect_rows(effects_path, replicates=BOOTSTRAPS, seed=554):
-    """Build method-vs-method CIs using the same trees within each height."""
+    """Build method CIs by pairing methods and resampling seed clusters.
+
+    Within each seed, first average that seed's paired differences over every
+    observed height. A seed missing any height is excluded as a whole rather
+    than contributing a smaller, implicitly reweighted cluster.
+    """
     effects = defaultdict(dict)
-    strata = {}
+    heights = {}
+    seeds = {}
+    all_trees = set()
     with Path(effects_path).open() as stream:
         for row in csv.DictReader(stream, delimiter="\t"):
             tree, method, baseline = row["tree"], row["method"], row["baseline"]
             height = tree.rsplit("_h", 1)[-1]
-            strata[tree] = height
+            seed_id = tree_seed(tree)
+            heights[tree] = height
+            seeds[tree] = seed_id
+            all_trees.add(tree)
             for metric in ("bias", "mae"):
                 if row[metric] != "NA":
-                    effects[baseline, metric, method][tree] = float(row[metric])
+                    key = (baseline, metric, method)
+                    if tree in effects[key]:
+                        raise ValueError(
+                            f"duplicate effect row for {tree}/{method}/{baseline}/{metric}"
+                        )
+                    effects[key][tree] = float(row[metric])
     output = []
     groups = sorted({(baseline, metric) for baseline, metric, _ in effects})
     for baseline, metric in groups:
-        methods = sorted(
+        method_set = {
             method for b, m, method in effects if b == baseline and m == metric
+        }
+        methods = sorted(
+            method_set,
+            key=lambda method: (
+                {"W_raw_fixed": 0, "W_raw_auto": 1}.get(method, 2),
+                method,
+            ),
         )
         for method_a, method_b in itertools.combinations(methods, 2):
             a = effects[baseline, metric, method_a]
             b = effects[baseline, metric, method_b]
-            shared = sorted(set(a) & set(b) & set(strata))
-            counts = defaultdict(int)
-            for tree in shared:
-                counts[str(strata[tree])] += 1
-            if len(shared) < 2 or any(n < 2 for n in counts.values()):
-                # Do not pretend a single tree within a height can estimate
-                # between-tree uncertainty. Keep the paired point estimate and
-                # denominator visible, but leave its interval unavailable.
+            shared = sorted(set(a) & set(b) & set(seeds))
+            observed_heights = sorted({heights[tree] for tree in all_trees})
+            by_seed_a, by_seed_b = defaultdict(dict), defaultdict(dict)
+            for tree in set(a) & set(seeds):
+                by_seed_a[seeds[tree]][heights[tree]] = a[tree]
+            for tree in set(b) & set(seeds):
+                by_seed_b[seeds[tree]][heights[tree]] = b[tree]
+            all_seeds = sorted({seeds[tree] for tree in all_trees})
+            complete_seeds = [
+                seed_id
+                for seed_id in all_seeds
+                if set(by_seed_a[seed_id]) == set(observed_heights)
+                and set(by_seed_b[seed_id]) == set(observed_heights)
+            ]
+            a_seed = {
+                seed_id: float(np.mean([by_seed_a[seed_id][h] for h in observed_heights]))
+                for seed_id in complete_seeds
+            }
+            b_seed = {
+                seed_id: float(np.mean([by_seed_b[seed_id][h] for h in observed_heights]))
+                for seed_id in complete_seeds
+            }
+            if len(complete_seeds) < 2:
                 result = {
                     "paired_trees": len(shared),
-                    "strata": len(counts),
+                    "paired_seeds": len(complete_seeds),
+                    "height_count": len(observed_heights),
+                    "dropped_incomplete_seeds": len(all_seeds) - len(complete_seeds),
+                    "strata": 1 if complete_seeds else 0,
                     "mean_difference": (
-                        float(np.mean([a[t] - b[t] for t in shared]))
-                        if shared
+                        float(np.mean([a_seed[t] - b_seed[t] for t in complete_seeds]))
+                        if complete_seeds
                         else None
                     ),
                     "ci95_low": None,
                     "ci95_high": None,
                     "replicates": 0,
                     "seed": seed + len(output),
-                    "status": "insufficient_trees_per_stratum",
+                    "status": "insufficient_complete_seed_clusters",
                 }
             else:
                 result = stratified_paired_bootstrap(
-                    a, b, strata, replicates, seed + len(output)
+                    a_seed,
+                    b_seed,
+                    {seed_id: "all" for seed_id in complete_seeds},
+                    replicates,
+                    seed + len(output),
                 )
+                result["paired_trees"] = len(shared)
+                result["paired_seeds"] = len(complete_seeds)
+                result["height_count"] = len(observed_heights)
+                result["dropped_incomplete_seeds"] = len(all_seeds) - len(complete_seeds)
                 result["status"] = "ok"
             output.append(
                 {
@@ -350,6 +738,9 @@ def write_paired_effects(effects_path, out_path, replicates=BOOTSTRAPS, seed=554
         "method_a",
         "method_b",
         "paired_trees",
+        "paired_seeds",
+        "height_count",
+        "dropped_incomplete_seeds",
         "strata",
         "mean_difference",
         "ci95_low",
@@ -381,6 +772,13 @@ def tree_label(run_id):
     match = re.match(r"^(s\d+_h\d+(?:\.\d+)?)\.", run_id)
     if not match:
         raise ValueError(f"unrecognized tree run ID: {run_id}")
+    return match.group(1)
+
+
+def tree_seed(tree_id):
+    match = re.match(r"^(s\d+)_h", tree_id)
+    if not match:
+        raise ValueError(f"unrecognized tree ID: {tree_id}")
     return match.group(1)
 
 
@@ -637,18 +1035,24 @@ def markdown_estimate(result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    freeze = sub.add_parser("freeze", help="write an immutable blind-test plan")
+    freeze = sub.add_parser("freeze", help="write an immutable blind-test plan (v1 or v2 with --design)")
+    freeze.add_argument("--design", type=Path, help="v2 panel design JSON (e.g. panel_v14.json)")
     freeze.add_argument("--out", type=Path, required=True)
     freeze.add_argument("--wga", type=Path, default=ROOT / "wga3")
     freeze.add_argument("--jobs", type=int, default=4)
-    freeze.add_argument("--threads", type=int, default=1)
-    freeze.add_argument("--timeout", type=int, default=600)
+    freeze.add_argument("--threads", type=int, default=None)
+    freeze.add_argument("--timeout", type=int, default=None)
+    freeze.add_argument("--mafft-timeout", type=int, default=None)
+    freeze.add_argument("--compile-cmd", default=None)
     check = sub.add_parser("check", help="verify frozen source and binary hashes")
     check.add_argument("plan", type=Path)
-    run = sub.add_parser("run-frozen", help="explicitly launch a locked blind run")
+    check.add_argument("--no-env", action="store_true", help="skip live CPU/memory checks")
+    run = sub.add_parser("run-frozen", help="explicitly launch or resume a locked blind run")
     run.add_argument("plan", type=Path)
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--dry-run", action="store_true")
+    run.add_argument("--resume", action="store_true", help="verify and resume an existing v2 panel")
+    run.add_argument("--skip-unblind", action="store_true", help="lock blind outputs without unblinding truth")
     pair = sub.add_parser("paired-bootstrap", help="write paired tree bootstrap CIs")
     pair.add_argument("effects", type=Path)
     pair.add_argument("--out", type=Path, required=True)
@@ -661,13 +1065,39 @@ def main():
     est.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
     if args.command == "freeze":
-        make_frozen_config(args.out, args.wga, args.jobs, args.threads, args.timeout)
+        if args.design:
+            threads = 4 if args.threads is None else args.threads
+            make_frozen_v2_config(
+                args.design,
+                args.out,
+                args.wga,
+                args.jobs,
+                threads,
+                args.timeout,
+                args.mafft_timeout,
+                args.compile_cmd,
+            )
+        else:
+            threads = 1 if args.threads is None else args.threads
+            timeout = 600 if args.timeout is None else args.timeout
+            make_frozen_config(args.out, args.wga, args.jobs, threads, timeout)
         print(f"Frozen plan written: {args.out}")
     elif args.command == "check":
-        config = validate_frozen_config(args.plan)
+        config = validate_frozen_config(args.plan, check_environment=not args.no_env)
         print(f"OK {config['integrity_sha256']}")
     elif args.command == "run-frozen":
-        print(json.dumps(run_frozen(args.plan, args.out, args.dry_run), indent=2))
+        print(
+            json.dumps(
+                run_frozen(
+                    args.plan,
+                    args.out,
+                    args.dry_run,
+                    resume=args.resume,
+                    skip_unblind=args.skip_unblind,
+                ),
+                indent=2,
+            )
+        )
     elif args.command == "paired-bootstrap":
         rows = write_paired_effects(args.effects, args.out, args.replicates, args.seed)
         print(f"Wrote {len(rows)} paired contrasts: {args.out}")

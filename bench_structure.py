@@ -14,9 +14,46 @@ from bench_strict import replay
 
 MOVE = "--rescue-relocation"
 INV = "--rescue-short-inv"
+MODES = (
+    ("default", []),
+    ("move_only", [MOVE]),
+    ("inv_only", [INV]),
+    ("both", [MOVE, INV]),
+)
 
 
-def examples(extra):
+def independent_examples(count=20):
+    """Independent v1.4 structural cases: inv50 (82001..) and move200+ (83001..), paired +/-."""
+    for i in range(count):
+        seed = 82001 + i
+        rng = random.Random(seed)
+        r = gen_seq(rng, 10000, 0.70)
+        k = 50
+        x = rng.randrange(500, 9000)
+        q_fwd = r[:x] + rc(r[x : x + k]) + r[x + k :]
+        yield "independent", "indep_inv50_fwd", seed, r, q_fwd, x, k, x, "-", "+"
+        q_rev = rc(q_fwd)
+        dest_rev = len(r) - x - k
+        yield "independent", "indep_inv50_rev", seed, r, q_rev, x, k, dest_rev, "+", "-"
+
+    for i in range(count):
+        seed = 83001 + i
+        rng = random.Random(seed)
+        r = gen_seq(rng, 10000, 0.70)
+        k = rng.randrange(200, 351)
+        x = rng.randrange(500, 9000 - k)
+        rest_len = len(r) - k
+        candidates = [
+            pos for pos in range(200, rest_len - 200) if abs(pos - x) >= 300
+        ]
+        dest = rng.choice(candidates)
+        seq, rest = r[x : x + k], r[:x] + r[x + k :]
+        for st, label in [("+", "indep_move200p_plus"), ("-", "indep_move200p_minus")]:
+            q = rest[:dest] + (seq if st == "+" else rc(seq)) + rest[dest:]
+            yield "independent", label, seed, r, q, x, k, dest, st, "+"
+
+
+def examples(extra, independent=0):
     # Same deterministic r, q and coordinates as bench_stress.cases(21001..5, False, ...).
     for i in range(5 + extra):
         group = "original" if i < 5 else "extra"
@@ -72,6 +109,8 @@ def examples(extra):
             yield "control", name, seed, ref, qry, 0, 0, 0, "+", "+"
         for name, ref, qry, *_ in negatives(seed, 5000):
             yield "negative", name, seed, ref, qry, 0, 0, 0, "+", "+"
+    if independent:
+        yield from independent_examples(independent)
 
 
 def run(binary, directory, ref, qry, flags):
@@ -114,20 +153,41 @@ def score(paf, x, k, dest, strand, background):
     wrong_bp = sum(
         s != background for r, s, q in pairs - expected if not x <= r < x + k
     )
-    return direction, len(correct), false_inv, wrong_bp
+    bp_0 = bp_2 = bp_10 = 0
+    if k > 0:
+        for line in paf.splitlines():
+            f = line.split("\t")
+            if len(f) < 12 or f[4] != strand:
+                continue
+            qs, qe, rs, re_ = int(f[2]), int(f[3]), int(f[7]), int(f[8])
+            err = max(abs(rs - x), abs(re_ - (x + k)), abs(qs - dest), abs(qe - (dest + k)))
+            if err == 0:
+                bp_0 = bp_2 = bp_10 = 1
+                break
+            if err <= 2:
+                bp_2 = bp_10 = 1
+            elif err <= 10:
+                bp_10 = 1
+    return direction, len(correct), false_inv, wrong_bp, bp_0, bp_2, bp_10
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=Path("./wga3"))
     parser.add_argument(
         "--baseline", type=Path, help="frozen binary for bytewise default checks"
     )
     parser.add_argument("--extra", type=int, default=20)
+    parser.add_argument(
+        "--independent",
+        type=int,
+        default=0,
+        help="number of independent v1.4 seed pairs (82001.. inv50 and 83001.. move200+)",
+    )
     parser.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)
-    summary = defaultdict(lambda: [0] * 8)
+    summary = defaultdict(lambda: [0] * 11)
     failures = []
     with (
         tempfile.TemporaryDirectory() as temp,
@@ -149,41 +209,41 @@ def main():
                 "correct_bp",
                 "false_inv",
                 "wrong_strand_bp",
+                "bp_exact",
+                "bp_2bp",
+                "bp_10bp",
                 "changed",
             ]
         )
         for group, name, seed, ref, qry, x, k, dest, strand, background in examples(
-            args.extra
+            args.extra, args.independent
         ):
             for label, seq in [("r", ref), ("q", qry)]:
                 (directory / f"{label}.fa").write_text(f">{label}\n{seq}\n")
             case = (group, name, seed)
-            baseline = run(args.bin.resolve(), directory, ref, qry, [])
+            outputs = {}
+            for mode, flags in MODES:
+                outputs[mode] = run(args.bin.resolve(), directory, ref, qry, flags)
+            baseline = outputs["default"]
             if (
                 args.baseline
                 and run(args.baseline.resolve(), directory, ref, qry, []) != baseline
             ):
                 raise ValueError(f"{case} default PAF changed")
-            enabled = run(args.bin.resolve(), directory, ref, qry, [MOVE, INV])
             if group == "original":
-                chosen = INV if name.startswith("inv") else MOVE
-                if run(args.bin.resolve(), directory, ref, qry, [chosen]) != enabled:
+                chosen = "inv_only" if name.startswith("inv") else "move_only"
+                other = "move_only" if chosen == "inv_only" else "inv_only"
+                if outputs[chosen] != outputs["both"]:
                     raise ValueError(f"{case} rescue switches interfere")
-                if (
-                    run(
-                        args.bin.resolve(),
-                        directory,
-                        ref,
-                        qry,
-                        [INV if chosen == MOVE else MOVE],
-                    )
-                    != baseline
-                ):
+                if outputs[other] != baseline:
                     raise ValueError(f"{case} unrelated switch affected output")
-            if not k and enabled != baseline:
-                failures.append((case, "changed negative or control"))
-            for mode, paf in [("default", baseline), ("enabled", enabled)]:
-                direction, correct, false_inv, wrong = score(
+            if not k:
+                for mode in ("move_only", "inv_only", "both"):
+                    if outputs[mode] != baseline:
+                        failures.append((case, f"{mode} changed negative or control"))
+            for mode, _ in MODES:
+                paf = outputs[mode]
+                direction, correct, false_inv, wrong, bp0, bp2, bp10 = score(
                     paf, x, k, dest, strand, background
                 )
                 changed = int(paf != baseline)
@@ -199,6 +259,9 @@ def main():
                         correct,
                         false_inv,
                         wrong,
+                        bp0,
+                        bp2,
+                        bp10,
                         changed,
                     ]
                 )
@@ -212,12 +275,15 @@ def main():
                         k > 0 and correct == k,
                         false_inv,
                         wrong,
+                        bp0,
+                        bp2,
+                        bp10,
                         changed,
                     ]
                 ):
                     stats[j] += val
                 if (
-                    mode == "enabled"
+                    mode == "both"
                     and group == "original"
                     and k >= 50
                     and correct != k
@@ -237,6 +303,9 @@ def main():
                 "complete",
                 "false_inv",
                 "wrong_strand_bp",
+                "bp_exact",
+                "bp_2bp",
+                "bp_10bp",
                 "changed",
             ]
         )
@@ -246,8 +315,8 @@ def main():
         raise ValueError(failures)
     print(
         "Validated",
-        sum(v[0] for key, v in summary.items() if key[2] == "enabled"),
-        "cases",
+        sum(v[0] for key, v in summary.items() if key[2] == "both"),
+        "cases across 4 switch modes",
     )
 
 

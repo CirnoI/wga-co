@@ -4,6 +4,30 @@
 
 **首要交付是一个可从多记录 FASTA 直接生成星形投影的入口，支持自动选参考和指定参考。** 高分化组已揭盲补测中，自动选参考让 10/10 棵树的 MAE 下降，均值从 0.0047329 降到 0.0029069，投影 F1 从 0.976542 升至 0.981572。原首叶在 20 叶中平均排名 17.4，必须用预先随机抽取的参考检验收益。第二项交付是可选的局部 CIGAR 修正，独立判定能否入选。结构救援和提速只占用回归与诊断时间。[原盲测与补测复核](ANALYSIS_v13_BLIND_TREE_20261217.md) [逐树数据](bench_runs/v14_medoid_posthoc_20261218/results/per_tree.tsv)
 
+## 执行状态：v1.4 全部工作线与正式 v2 盲测已完成，17/17 验收通过（2026-12-25）
+
+**正式结论：推荐 `wga_star.py --reference auto` 作为多记录 FASTA 星形投影的优先模式。** 完整盲测报告与一页决策表见 [v1.4 全长盲测验证与交付报告](ANALYSIS_v14_BLIND_TREE_20261225.md)。开发归档位于 `bench_runs/v13_suite_test/v14.jVz82w8O`，正式盲测归档位于 `bench_runs/v14_blind_20261224`；94 项单元测试全通过（0 失败、0 跳过），`bench_runs/v13/wga3_final --selftest` 全项通过，v1 历史冻结计划通过原快照校验器复核（`f6259ee65eacdc550de9049a9258e97487643fc02be6c4e6dfea8c6b4bf4b995`）。
+
+| 工作线 | 已实现与验收交付 | 关键实测结论 |
+|---|---|---|
+| A | `wga_star.py` 自动/指定参考入口；`bench_diag.py replay-history` 与 `real-star-timing` | 30/30 历史选点与 570/570 自动方向完整 CIGAR 回放全通过；20 叶全长冷启动选点 1.08–1.20 s / 88 MiB。7 份真实叶绿体（`NC_*.fa`）1 预热 + 5 次交错计时：自动（`NC_007500.1`）vs 固定（`NC_001879.2`）中位墙钟 339.87 s vs 339.18 s（+0.20%，远低于 20% 门槛，其中选点 0.217 s）、峰值 RSS 137,556 vs 137,552 KiB（+0.003%），5 轮 `star.fa` 哈希一致；20 叶全长模拟树 `s21001_h0.02` 上自动模式因中心参考更近端到端反降 28.9%（155.47 s → 110.48 s） |
+| B | `bench_report.py --verify-legacy-star` 与 `--verify-frozen`；`bench_diag.py attribution`；`test_score.py` 手算 4 叶 NJ 分裂变更与归档回放断言 | 独立复核旧档 60 逐树行与 32 汇总行，并独立复核正式 v2 盲测 150 逐树策略行与 8 汇总行（零差异）。B.4 5 例历史退化逐坐标归因定位：`s31008_h0.1` 自动参考总体 MAE 下降 0.001109 但近缘支对误差上升致分裂 1→2；`s31005_h0.1` `rc` 变换下 `sp16` 零变化而 `sp17` 发生 954 增 / 954 丢 / 1,738 替换（同链），致 `sp16/sp17` 错配 329→1,157、JC 跳变 +0.005601（`rot`/`both` 均为 0） |
+| C | `bench_diag.py stratify` 30 树历史错配分层；`bench_indel.py` 全长 3 树 H12 探针 | 历史高档 `auto15` 将直接对错配率由 1.579% 降至 1.144%、非参考对由 1.907% 降至 1.635%、无覆盖真值由 2.958% 降至 2.206%；非参考对残余错配中 **94.8%** 位于距 indel 边界 ≤10 bp（0 bp 42.4%、1–3 bp 39.4%、4–10 bp 13.1%），错链恒为 0，IR 错配率（1.635%）与全基因组一致。全长 20 叶高分化 3 树（`s21001/21002/21003_h0.1`）共 600/600 合规窗口均已最优、0 个严格提分路径，正式按 C.2 结束局部 DP 试验，不改动 `wga3.cpp` |
+| D | `panel_v14.json`、`bench_frozen_v2.py`、`bench_validation.py` v2 冻结/检查/盲测执行器、`test_frozen_v2.py` 5 类故障注入单测 | **正式 v2 盲测全部完成并通过独立复核**：30 树（`81001–81010 × 0.02/0.05/0.10`）、12,570 逻辑 / 11,078 物理任务（11,048 WGA + 30 MAFFT）全部一次 `ok`（0 失败、0 重试、0 `replayFail`、0 不完整星形），盲测执行墙钟 10h 43m、累计 CPU 44.24 核时、单进程峰值 RSS 458.2 MiB、占盘 3.9 GiB；17/17 项预登记规则全部 `pass` |
+| 维护者 | `bench_structure.py` 四开关模式 + 独立种子 `82001–82020` / `83001–83020`；`bench_regression.py` `quick` 与 `real --timing` | 140 旧对照与 60 阴性在 `default`/`move_only`/`inv_only`/`both` 全部零变化；独立 `inv50` 正反对称回收 98.2% 正确 bp（12/20 完整，≤2 bp 断点 19/20），`move200+` 正链回收 93.65% 正确 bp（14/20 完整，≤2 bp 断点 19/20），两项实验救援保持默认关闭。`quick` `diff.tsv` 仅表头；`real --timing --repeats 5` 加速比 0.997–1.009 |
+
+**正式盲测摘要（`81001–81010`，独立确认）**　高档 `h=0.10` 主比较中，`auto15` 相对固定 `sp00` 将 `W−T` MAE 从 `0.0049437` 降至 `0.0025190`（**−49.05%**，10/10 胜，95% CI `[+0.0014004, +0.0034219]`，同时追平单拷贝 `MAFFT_single` 的 `0.0026208`）；相对每树 3 个预抽随机参考均值（`0.0031398`）降低 **19.77%**（10/10 胜，95% CI `[+0.0003389, +0.0009283]`）。低/中档 MAE 同步下降 38.3% 与 42.6%，三档直接/投影 F1 与有效列全面上升，三档非零 RF 与分裂数均不高于对照（`1→1` / `0→0` / `1→1`）。30 树揭盲后真值中心排名：`fixed` 均排 16.97/20，`auto15` 均排 **1.43/20**（20/30 命中第 1、29/30 进 Top-3）。[决策表](bench_runs/v14_blind_20261224/decision.tsv) [配对汇总](bench_runs/v14_blind_20261224/summary.tsv) [逐树明细](bench_runs/v14_blind_20261224/per_tree.tsv) [独立复核](bench_runs/v14_blind_20261224/independent_verified_summary.tsv)
+
+**复核命令（正式盲测归档）**　旧 v1 `combined/frozen_plan.json` 仍使用 `bench_runs/v13_validation/blind16_20261214_control/frozen_sources/bench_validation.py check` 校验；本轮 v2 盲测归档复核如下：
+
+```bash
+export PATH="/home/cirno1/miniforge3/envs/mga-co/bin:$PATH"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+python -B bench_validation.py check bench_runs/v14_blind_20261224/frozen_plan.json
+python -B bench_report.py --verify-frozen bench_runs/v14_blind_20261224 \
+  --out bench_runs/v14_blind_20261224/independent_verified.tsv
+```
+
 ## 1. 六天内的交付节奏
 
 | 时间 | 当班工作与依赖 | 到点要看到的结果 | 未达到时的处理 |
@@ -206,8 +230,8 @@ python -B bench_validation.py run-frozen "$WGA_RUN/frozen_v2.json" \
 
 正式启动使用同一条 `run-frozen` 命令并移除 `--dry-run`。恢复使用相同目录和计划加 `--resume`。D 在开发面板上验证重复启动不会追加重复结果，再将启动、恢复、核验和生成报告的实际命令写入本轮归档。
 
-## 6. 第五天交付清单
+## 6. 第五天交付清单（已全部闭环）
 
-- 可运行的多记录 FASTA 入口，自动与显式两种模式的最小示例，选点理由、逐样本状态、星形 FASTA 和可追溯的 PAF。列出实验开关状态和回退方法。
-- 冻结计划、源码与二进制快照、逻辑任务与物理任务对照、失败尝试、核验结果、逐对和逐树表、配对区间和复算命令。`bench_runs/` 在本机受 Git 忽略规则管理，交付报告注明数据位置和摘要。
-- 一页决策表写明主结果、随机起点收益、局部增量、最差退化、RF 变化、真实耗时、总机时与缺失分母。每个未通过项都附最小复现场景和下一轮可检验的假设。
+- [x] 可运行的多记录 FASTA 入口（[wga_star.py](wga_star.py)），自动与显式两种模式的最小示例（[README.md](README.md#多记录-fasta-星形投影v14)），选点理由、逐样本状态、星形 FASTA 和可追溯 PAF；实验开关状态和回退方法见交付报告第 6 节。
+- [x] 冻结计划（[frozen_plan.json](bench_runs/v14_blind_20261224/frozen_plan.json)）、源码与二进制摘要、逻辑任务与物理任务对照（[tasks.tsv](bench_runs/v14_blind_20261224/tasks.tsv)）、尝试记录（[attempts.tsv](bench_runs/v14_blind_20261224/attempts.tsv)）、核验结果（[verification.json](bench_runs/v14_blind_20261224/verification.json) / [independent_verified_summary.tsv](bench_runs/v14_blind_20261224/independent_verified_summary.tsv)）、逐对和逐树表、配对区间和复算命令。`bench_runs/` 在本机受 Git 忽略规则管理，交付报告已注明数据位置和摘要。
+- [x] 一页决策表与最终盲测交付报告见 [ANALYSIS_v14_BLIND_TREE_20261225.md](ANALYSIS_v14_BLIND_TREE_20261225.md)（完整列出主结果、随机起点收益、局部早停决策、最差退化、RF 变化、真实耗时、总机时、缺失分母及下一轮可检验假设）。

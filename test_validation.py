@@ -40,19 +40,52 @@ class PairedBootstrapTests(unittest.TestCase):
             with source.open("w", newline="") as stream:
                 writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
                 writer.writerow(["tree", "method", "baseline", "pairs", "bias", "mae"])
-                for tree, a, b in [
-                    ("s1_h0.02", 0.01, 0.03),
-                    ("s2_h0.02", 0.02, 0.05),
-                    ("s3_h0.10", 0.04, 0.09),
-                    ("s4_h0.10", 0.05, 0.12),
+                for seed, a, b in [
+                    (1, 0.01, 0.03),
+                    (2, 0.02, 0.05),
+                    (3, 0.04, 0.09),
+                    (4, 0.05, 0.12),
                 ]:
-                    writer.writerow([tree, "A", "T", 190, a, a])
-                    writer.writerow([tree, "B", "T", 190, b, b])
+                    for height, offset in [("0.02", 0), ("0.10", 0.005)]:
+                        tree = f"s{seed}_h{height}"
+                        writer.writerow([tree, "A", "T", 190, a + offset, a + offset])
+                        writer.writerow([tree, "B", "T", 190, b + offset, b + offset])
             rows = validation.paired_effect_rows(source, replicates=100, seed=10)
             self.assertEqual(len(rows), 2)  # bias and MAE, each paired by tree
-            self.assertTrue(all(row["paired_trees"] == 4 for row in rows))
+            self.assertTrue(all(row["paired_trees"] == 8 for row in rows))
+            self.assertTrue(all(row["paired_seeds"] == 4 for row in rows))
+            self.assertTrue(all(row["height_count"] == 2 for row in rows))
             self.assertTrue(all(row["method_a"] == "A" for row in rows))
             self.assertTrue(all(row["mean_difference"] < 0 for row in rows))
+
+    def test_cross_height_effect_bootstrap_resamples_complete_seed_clusters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "effects.tsv"
+            with source.open("w", newline="") as stream:
+                writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+                writer.writerow(["tree", "method", "baseline", "pairs", "bias", "mae"])
+                values = {
+                    (1, "0.02"): 1.0,
+                    (1, "0.10"): -1.0,
+                    (2, "0.02"): -1.0,
+                    (2, "0.10"): 1.0,
+                    (3, "0.02"): 100.0,
+                }
+                for (seed_id, height), difference in values.items():
+                    tree = f"s{seed_id}_h{height}"
+                    writer.writerow([tree, "W_raw_fixed", "T", 6, difference, difference])
+                    writer.writerow([tree, "W_raw_auto", "T", 6, 0.0, 0.0])
+            rows = validation.paired_effect_rows(source, replicates=100, seed=20)
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                self.assertEqual(row["method_a"], "W_raw_fixed")
+                self.assertEqual(row["method_b"], "W_raw_auto")
+                self.assertEqual(row["paired_trees"], 5)
+                self.assertEqual(row["paired_seeds"], 2)
+                self.assertEqual(row["height_count"], 2)
+                self.assertEqual(row["dropped_incomplete_seeds"], 1)
+                self.assertEqual(row["mean_difference"], 0.0)
+                self.assertEqual((row["ci95_low"], row["ci95_high"]), (0.0, 0.0))
 
 
 class FreezeTests(unittest.TestCase):

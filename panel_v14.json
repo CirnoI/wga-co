@@ -1,0 +1,108 @@
+{
+  "format": "wga-co-panel-design-v2",
+  "name": "wga-co-v1.4-blind-tree-panel",
+  "panel_type": "blind",
+  "seeds": [
+    81001,
+    81002,
+    81003,
+    81004,
+    81005,
+    81006,
+    81007,
+    81008,
+    81009,
+    81010
+  ],
+  "excluded_seeds": [
+    21001,
+    21002,
+    21003,
+    31001,
+    31002,
+    31003,
+    31004,
+    31005,
+    31006,
+    31007,
+    31008,
+    31009,
+    31010
+  ],
+  "heights": [
+    0.02,
+    0.05,
+    0.1
+  ],
+  "taxa": 20,
+  "quick": false,
+  "no_repeats": false,
+  "strategies": [
+    "fixed",
+    "auto15",
+    "random3"
+  ],
+  "fixed_reference": "sp00",
+  "random_reference_rng_seed": 1401,
+  "random_references": {
+    "81001": ["sp14", "sp19", "sp15"],
+    "81002": ["sp03", "sp13", "sp16"],
+    "81003": ["sp07", "sp08", "sp14"],
+    "81004": ["sp17", "sp19", "sp15"],
+    "81005": ["sp16", "sp09", "sp14"],
+    "81006": ["sp10", "sp13", "sp18"],
+    "81007": ["sp13", "sp10", "sp01"],
+    "81008": ["sp07", "sp03", "sp15"],
+    "81009": ["sp14", "sp19", "sp07"],
+    "81010": ["sp11", "sp18", "sp00"]
+  },
+  "include_direct": true,
+  "include_transforms": true,
+  "transform_modes": [
+    "rot",
+    "rc",
+    "both"
+  ],
+  "transform_strategies": [
+    "fixed",
+    "auto15"
+  ],
+  "include_single_copy": true,
+  "include_mafft": true,
+  "engine_args": [],
+  "local_refinement": {
+    "enabled": false,
+    "decision": "stop_h12",
+    "reason": "H12 offline indel probe on development tree found 200/200 windows already optimal and 0 strictly improving paths; keeping frozen v1.3 engine."
+  },
+  "execution_policy": {
+    "max_jobs": 4,
+    "max_total_threads": 16,
+    "memory_limit_gib_per_process": 6,
+    "reserved_system_memory_gib": 4,
+    "wga_timeout_s": 600,
+    "mafft_timeout_s": 7200,
+    "retry_max_attempts": 2,
+    "retry_on_timeout": false,
+    "blas_threads": 1
+  },
+  "statistics": {
+    "bootstrap_unit": "independent_seed_cluster",
+    "bootstrap_replicates": 20000,
+    "bootstrap_seed": 7554,
+    "ci_alpha": 0.05
+  },
+  "thresholds": {
+    "primary_height": 0.1,
+    "primary_mae_rel_reduction_min": 0.25,
+    "primary_ci_low_gt": 0.0,
+    "random_control_ci_low_gt": 0.0,
+    "low_mid_mae_increase_max": 0.0001,
+    "projected_f1_drop_max": 0.001,
+    "valid_columns_rel_drop_max": 0.005,
+    "direct_f1_drop_max": 0.001,
+    "rf_nonzero_not_worse": true,
+    "splits_not_worse": true,
+    "speed_rss_overhead_max": 0.2
+  }
+}

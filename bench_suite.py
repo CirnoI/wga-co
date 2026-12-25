@@ -27,6 +27,8 @@ from Bio.Seq import reverse_complement
 
 ROOT = Path(__file__).resolve().parent
 TABLE_LOCK = Lock()
+TELEMETRY = ("rawPairs", "kept", "coreTested", "extended", "skippedCovered", "replayFail", "blocks")
+RUN_FIELDS = "id status wall_s cpu_s maxrss_kib " + " ".join(TELEMETRY)
 
 
 def table(path, header, row):
@@ -54,20 +56,49 @@ def read(path):
         }
 
 
+def pair_command(wga, r, q, circular, threads, extra, msa):
+    cmd = [wga, "--circular" if circular else "--linear", "-t", threads, *extra]
+    if msa is not None:
+        cmd.extend(["--msa", msa])
+    return [*cmd, r, q]
+
+
+def alignment_status(log, stdout, stats):
+    match = re.search(r"\[out\] blocks=(\d+) status=(\w+)", log)
+    if (
+        not match
+        or stats.get("replayFail") != "0"
+        or any(k not in stats for k in TELEMETRY)
+    ):
+        return "telemetry_error"
+    blocks = int(match[1])
+    if match[2] != ("ok" if blocks else "no_hits") or int(stats["blocks"]) != blocks:
+        return "status_error"
+    with stdout.open() as f:
+        if sum(1 for line in f if line.strip() and not line.startswith("#")) != blocks:
+            return "block_count_error"
+    return match[2]
+
+
 class Run:
-    def __init__(self, args):
+    def __init__(self, args, *, task_dir=None):
         self.args = args
-        self.out = args.out.resolve()
+        self.out = args.out.resolve() if task_dir is None else task_dir
         self.out.mkdir(parents=True, exist_ok=False)
         self.logs = self.out / "logs"
         self.logs.mkdir()
         self.failed = []
+        if task_dir is not None:  # Isolated attempt; the panel owns config.json.
+            return
         files = [
             *ROOT.glob("bench*.py"),
+            ROOT / "wga_star.py",
             args.wga,
             ROOT / "wga3.cpp",
             ROOT / "partition_baseline",
         ]
+        if getattr(args, "input", None):
+            files.append(args.input)
         if args.cp:
             files.extend(
                 args.cp / x
@@ -92,7 +123,7 @@ class Run:
         }
         (self.out / "config.json").write_text(json.dumps(info, indent=2, default=str))
 
-    def command(self, tag, cmd, inputs, limit=None):
+    def command(self, tag, cmd, inputs, limit=None, *, env=None, memory_limit_bytes=None):
         prefix = self.logs / tag
         stdout = Path(f"{prefix}.out")
         stderr = Path(f"{prefix}.err")
@@ -103,14 +134,28 @@ class Run:
             "id command inputs_sha256",
             [tag, json.dumps(cmd), json.dumps({str(p): digest(p) for p in inputs})],
         )
+        launch = ["/usr/bin/time", "-f", "%U %S %M", "-o", usage]
+        preexec = None
+        if memory_limit_bytes is not None:
+            prlimit_bin = shutil.which("prlimit")
+            if prlimit_bin:
+                launch.extend([prlimit_bin, f"--as={int(memory_limit_bytes)}", "--"])
+            else:
+                import resource
+
+                cap = int(memory_limit_bytes)
+                preexec = lambda: resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+        launch.extend(cmd)
         start = time.monotonic()
         status = "ok"
         with stdout.open("w") as out, stderr.open("w") as err:
             p = subprocess.Popen(
-                ["/usr/bin/time", "-f", "%U %S %M", "-o", usage, *cmd],
+                launch,
                 start_new_session=True,
                 stdout=out,
                 stderr=err,
+                env=env,
+                preexec_fn=preexec,
             )
             try:
                 p.wait(timeout=limit or self.args.timeout)
@@ -127,62 +172,43 @@ class Run:
             u, s, rss = times[-1].split()
             cpu = float(u) + float(s)
         log = stderr.read_text(errors="replace")
-        keys = [
-            "rawPairs",
-            "kept",
-            "coreTested",
-            "extended",
-            "skippedCovered",
-            "replayFail",
-            "blocks",
-        ]
         stats = dict(re.findall(r"\b(\w+)=(\d+)\b", log))
         if cmd[0] == str(self.args.wga) and status == "ok":
-            match = re.search(r"\[out\] blocks=(\d+) status=(\w+)", log)
-            if (
-                not match
-                or stats.get("replayFail") != "0"
-                or any(k not in stats for k in keys)
-            ):
-                status = "telemetry_error"
-            elif match[2] != ("ok" if int(match[1]) else "no_hits"):
-                status = "status_error"
-            elif not int(match[1]):
-                status = "no_hits"
-            if status in ("ok", "no_hits"):
-                with stdout.open() as f:
-                    if sum(
-                        1 for line in f if line.strip() and not line.startswith("#")
-                    ) != int(match[1]):
-                        status = "block_count_error"
+            status = alignment_status(log, stdout, stats)
+        elif Path(cmd[0]).name == "mafft":
+            stats = {}
         table(
             self.out / "runs.tsv",
-            "id status wall_s cpu_s maxrss_kib " + " ".join(keys),
-            [tag, status, wall, cpu, rss, *(stats.get(k) for k in keys)],
+            RUN_FIELDS,
+            [tag, status, wall, cpu, rss, *(stats.get(k) for k in TELEMETRY)],
         )
         if status not in ("ok", "no_hits"):
             self.failed.append(tag)
             return None
         return stdout
 
-    def pair(self, tag, r, q, circular=True, threads=None, extra=(), project=True):
-        msa = self.logs / f"{tag}.msa"
-        cmd = [
-            self.args.wga,
-            "--circular" if circular else "--linear",
-            "-t",
-            threads or self.args.threads,
-            *extra,
-        ]
-        if project:
-            cmd.extend(["--msa", msa])
-        path = self.command(tag, [*cmd, r, q], [r, q])
+    def pair(
+        self,
+        tag,
+        r,
+        q,
+        circular=True,
+        threads=None,
+        extra=(),
+        project=True,
+        *,
+        env=None,
+        memory_limit_bytes=None,
+    ):
+        msa = self.logs / f"{tag}.msa" if project else None
+        cmd = pair_command(self.args.wga, r, q, circular, threads or self.args.threads, extra, msa)
+        path = self.command(
+            tag, cmd, [r, q], env=env, memory_limit_bytes=memory_limit_bytes
+        )
         if path is None:
             return None
         try:
-            return self.validate_pair(
-                path, msa if project else None, r, q, tag, circular
-            )
+            return self.validate_pair(path, msa, r, q, tag, circular)
         except (ValueError, KeyError, IndexError, OSError, AssertionError) as e:
             table(self.out / "errors.tsv", "id reason", [tag, str(e)])
             self.failed.append(tag)
@@ -208,12 +234,22 @@ class Run:
                 raise ValueError(f"{tag}: PAF and projection disagree")
         return parsed, rows
 
-    def mafft(self, tag, seqs):
-        inp = fasta(self.out / f"{tag}.fa", seqs)
+    def mafft(
+        self,
+        tag,
+        seqs,
+        *,
+        inp=None,
+        mafft_bin="mafft",
+        limit=7200,
+        env=None,
+        memory_limit_bytes=None,
+    ):
+        inp = Path(inp) if inp is not None else fasta(self.out / f"{tag}.fa", seqs)
         path = self.command(
             tag,
             [
-                "mafft",
+                mafft_bin,
                 "--retree",
                 2,
                 "--maxiterate",
@@ -223,7 +259,9 @@ class Run:
                 inp,
             ],
             [inp],
-            7200,
+            limit,
+            env=env,
+            memory_limit_bytes=memory_limit_bytes,
         )
         if path is None:
             return None
@@ -511,6 +549,9 @@ def main():
     p.add_argument("--seeds", type=int, nargs="+", default=[21001])
     p.add_argument("--heights", type=float, nargs="+", default=[0.02, 0.1])
     p.add_argument("--no-repeats", action="store_true")
+    p.add_argument("--star-only", action="store_true", help="development tree: run only selected reference stars")
+    p.add_argument("--references", nargs="+", help="star strategies: sp00, auto, random3 or explicit leaf IDs")
+    p.add_argument("--resume", action="store_true", help="verify and resume an existing --star-only panel")
     p.add_argument("--sizes", type=int, nargs="+")
     p.add_argument("--counts", type=int, nargs="+")
     p.add_argument("--repeats", type=int)
@@ -543,6 +584,19 @@ def main():
             p.error("sizes, seeds and heights must be positive and unique")
     if args.taxa < 4:
         p.error("tree requires at least four leaves")
+    if args.star_only:
+        if args.panel != "tree":
+            p.error("--star-only requires tree")
+        from bench_star import run_panel
+
+        args.references = args.references or ["sp00", "auto", "random3"]
+        try:
+            run_panel(args)
+        except (ValueError, OSError, RuntimeError) as exc:
+            p.error(str(exc))
+        return
+    if args.references or args.resume:
+        p.error("--references and --resume require tree --star-only")
     run = Run(args)
     if args.panel == "compat":
         compatibility(run)

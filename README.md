@@ -130,6 +130,88 @@ python -m unittest test_bench
 python bench_suite.py tree --quick --taxa 4 --heights 0.02 --out bench_runs/demo
 ```
 
+### 多记录 FASTA 星形投影（v1.4，已通过盲测验收）
+
+`wga_star.py` 从一个多记录 FASTA 选择参考并按 `reference → query` 运行成对引擎，输出参考骨架投影（插入列不保留）。**推荐优先使用默认的 `--reference auto` 模式**（按环状序列全量去重 canonical 15-mer 距离和自动选参考，已通过 v1.4 30 树独立盲测 17/17 项验收，高分化 MAE 相对固定首叶降低 49.05%、相对随机参考降低 19.77%，详见 [v1.4 盲测交付报告](ANALYSIS_v14_BLIND_TREE_20261225.md)）；若数据有线性边界使用 `--linear`，也可用 `--reference <FASTA_ID>` 显式指定参考作为回退。程序保存 `choices.tsv`、逐对 PAF/投影和运行日志；只有全部查询均经 PAF/投影一致性验证后才生成完整 `star.fa`。
+
+```bash
+python -B wga_star.py --input samples.fa --reference auto --wga ./wga3 \
+  --threads 4 --out bench_runs/star_run
+python -B wga_star.py --input samples.fa --reference sp00 --wga ./wga3 \
+  --threads 4 --out bench_runs/star_fixed
+```
+
+`sp00` 应替换为实际记录 ID。`projections.tsv` 的 `blocks` 是回放通过的主块数，不是比对碱基数。`no_hits` 保留全缺口行；运行或回放失败不生成完整 `star.fa`。
+
+### 仅跑开发集星形方向与续跑（v1.4）
+
+从 `wga-co/` 执行。`--star-only` 只接受开发种子 `21001–21003`，不运行全对、变换、单拷贝或 MAFFT。下例使用本机归档的原引擎，在 1/16 长度上跑一棵 20 叶树。没有该归档时可用已构建的 `./wga3` 做开发测试，不能与冻结版混记。
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+run=$(mktemp -d bench_runs/v13_suite_test/v14.XXXXXXXX)
+star=(python -B bench_suite.py tree --star-only --quick --references sp00 auto random3
+      --seeds 21001 --heights 0.10 --taxa 20 --jobs 4 --threads 4
+      --wga bench_runs/v13/wga3_final --out "$run/dev")
+"${star[@]}"
+"${star[@]}" --resume
+python -B bench_report.py "$run/dev"
+python -B bench_indel.py --archive "$run/dev" --tree s21001_h0.1 --out "$run/indel"
+```
+
+`--references` 可选任意已有叶名、`auto`、`random3` 的非重复组合。随机参考按本次种子升序抽取，同种子各树高复用。`choices.tsv` 和 `star_plan.json` 在比对前锁定；相同参考的不同策略在 `tasks.tsv` 各有逻辑记录，`manifest.tsv`、`runs.tsv` 每个实际方向仅一条。`attempts.tsv` 保留所有尝试。续跑使用相同目录、参数、输入和版本；已提交任务需重新核对摘要、方向、块数、CIGAR 及投影。中断、可重试退出或损坏的结果至多补一次，超时不自动重试。
+
+`pairs.tsv` 覆盖每个策略的所有无序叶对。`per_tree.tsv`、`summary.tsv` 分别给出逐树指标和对照减自动的配对结果；随机对照先在树内平均三个 MAE。`verification.json` 记录任务数、JC 不完整的星形数和表格摘要。无有效距离时保留 F1 分母，不报告缩小分母后的 MAE。开发结果不替代独立盲测。
+
+`bench_indel.py` 仅读已完成的开发档案，在自动参考下检查前 200 个合规窗口，输出前后路径、坐标和跳过原因。`summary.tsv` 中 `insufficient` 表示样本不足，`stop` 表示满足本轮早停条件。这里的错配是 CIGAR `X`，不是同源真值错误；不改写引擎或比对输出。
+
+### 参考策略树评分与独立复算（v1.4）
+
+树面板现在实际运行 canonical 15-mer 自动参考与固定 `sp00`，另可保存诊断参考；逐对星形表核验全部叶对分母并记录 `T/P/W`、`tp/pred/truth`。报告从整棵树汇总，跨树高推断按种子聚类并使用固定减自动（正值为自动参考 MAE 改善）。对已有树面板可单独重建报告并独立复核逐对评分：
+
+```bash
+python -B bench_report.py bench_runs/v13_suite_test/my_tree_run
+python -B bench_report.py --verify-legacy-star \
+  bench_runs/v14_medoid_posthoc_20261218/results \
+  --out bench_runs/v13_suite_test/legacy_recomputed.tsv
+```
+
+第二条不重跑比对；会验证归档的 30 棵树、固定/自动两种方法各 190 对、逐树指标以及历史逐层与跨种子 bootstrap 汇总，并输出 `legacy_recomputed.tsv` 和 `_summary.tsv`。
+
+### v2 盲测冻结、隔离执行与独立复核（v1.4）
+
+`panel_v14.json` 定义 v1.4 版本化面板设计（种子、随机参考表、变换、MAFFT、资源策略、统计参数和预登记判定阈值）。`bench_validation.py` 的 v2 分支支持设计冻结、哈希与环境校验、不创建目录的 `--dry-run` 预检，以及经 `bench_frozen_v2.py` 提供的跨树 4 槽调度（WGA + MAFFT 长任务优先）、真值分目录与 `spawn` 选点隔离、揭盲前锁定 `blind_manifest.json`、故障断点续跑与 `decision.tsv` 判定输出：
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+python -B bench_validation.py freeze --design panel_v14.json \
+  --wga bench_runs/v13/wga3_final --jobs 4 --threads 4 \
+  --out bench_runs/v13_suite_test/frozen_v2.json
+python -B bench_validation.py check bench_runs/v13_suite_test/frozen_v2.json
+python -B bench_validation.py run-frozen bench_runs/v13_suite_test/frozen_v2.json \
+  --out bench_runs/v14_blind --dry-run
+# 正式执行（中断后加 --resume；仅锁定盲测输出不揭盲可加 --skip-unblind）：
+python -B bench_validation.py run-frozen bench_runs/v13_suite_test/frozen_v2.json \
+  --out bench_runs/v14_blind
+# 独立复核（验证 blind_manifest.json 摘要并从 pairs/distances/truth 重算全部逐树与汇总表）：
+python -B bench_report.py --verify-frozen bench_runs/v14_blind \
+  --out bench_runs/v14_blind/independent_verified.tsv
+```
+
+诊断与结构回归扩展入口：
+
+```bash
+# A.4 历史 30 选点 / 570 有向完整 CIGAR 回放与冷启动计时；B.4 回归归因；C.1 错配分层；7 份真实叶绿体交错星形计时
+python -B bench_diag.py replay-history --out bench_runs/v13_suite_test/diag_replay
+python -B bench_diag.py attribution    --out bench_runs/v13_suite_test/diag_attr
+python -B bench_diag.py stratify       --out bench_runs/v13_suite_test/diag_strat
+python -B bench_diag.py real-star-timing --wga bench_runs/v13/wga3_final --repeats 5 --threads 4 --out bench_runs/v13_suite_test/diag_star_time
+
+# 结构救援四模式（default/move_only/inv_only/both）+ 独立随机种子（82001.. inv50 / 83001.. move200+）
+python -B bench_structure.py --bin bench_runs/v13/wga3_final --baseline bench_runs/v13/wga3_final \
+  --extra 20 --independent 20 --out bench_runs/v13_suite_test/structure_indep
+```
+
 ## 常用参数速查
 
 ### 细胞器 / 长序列模式（默认）
@@ -175,8 +257,14 @@ python bench_suite.py tree --quick --taxa 4 --heights 0.02 --out bench_runs/demo
 | `bench_pairwise.py` | 配对工具速度/坐标评分，含输出退出状态、真实输出回放和可回放路径限制 |
 | `bench_events.py` | 保持旧严格分数不变，附加序列等价滑移、缺口拆块断点和主/次块召回指标 |
 | `bench_regression.py` | 冻结 quick/real/nightly 回归、规范化映射/CIGAR/歧义差异及单核交错计时 |
-| `bench_structure.py` | 移位与短倒位实验开关的正反例、回放和目标坐标召回评测 |
-| `bench_validation.py` | 整树配对 bootstrap、盲测文件哈希冻结与运行资源预算估算 |
+| `bench_structure.py` | 移位与短倒位实验开关四模式及独立种子（`--independent`）的正反例、断点精度、回放和目标坐标召回评测 |
+| `bench_validation.py` | 整树配对 bootstrap、v1/v2 盲测文件哈希冻结（`--design`）、环境检查与运行资源预算估算 |
+| `bench_frozen_v2.py` | v2 盲测跨树 4 槽调度（WGA+MAFFT）、真值隔离选点、`blind_manifest.json` 锁定、断点恢复与预登记判定 |
+| `bench_diag.py` | v1.4 诊断工具：A.4 历史 570 方向回放与冷启动计时、B.4 回归归因、C.1 错配分层、真实叶绿体星形交错计时 |
+| `panel_v14.json` | v1.4 预登记盲测面板设计（种子 `81001–81010`、随机对照表、资源预算与 §4 判定阈值） |
+| `ANALYSIS_v14_BLIND_TREE_20261225.md` | v1.4 独立全长盲测验证报告、一页决策表、边缘例审计与下一轮研发方向 |
+| `bench_star.py` | `tree --star-only` 开发集参考选择、方向去重、逐任务续跑与验收 |
+| `bench_indel.py` | 开发集局部插缺窗口的固定端点双段仿射评分诊断 |
 | `partition_baseline.cpp` | 零依赖 C++20 传统“注释分区→双段仿射 Gotoh 全局比对→拼接”基线工具 |
 | `PROGRESS.md` | M0–M5 及 v1.1（R1–R5）分阶段改造与验收进展文档 |
 | `mkrnd.cpp` / `mkreads.cpp` / `mkdiploid.py` | 随机序列与定长短读/二倍体测试数据生成 |
